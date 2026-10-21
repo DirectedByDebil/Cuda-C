@@ -1,12 +1,13 @@
-CC = /usr/local/cuda-13.2/bin/nvcc 
-CFLAGS = -c -O2 -arch=native
-LDFLAGS = -lGL -lGLU -lglut
+CC = /usr/local/cuda-13.2/bin/nvcc
+CFLAGS = -c -O2 -arch=native -Xcompiler -fopenmp
+LDFLAGS  = -lGL -lGLU -lglut -Xcompiler -fopenmp
+
 SOURCES = main.cu
 OBJECTS = $(SOURCES:.cu=.o)
 EXECUTABLE = cuda_1
 
 all: $(EXECUTABLE)
-	
+
 $(EXECUTABLE): $(OBJECTS)
 	$(CC) $(LDFLAGS) $(OBJECTS) -o $@
 
@@ -16,10 +17,12 @@ main.o: main.cu
 clean:
 	rm -rf $(OBJECTS) $(EXECUTABLE)
 
-debug: CFLAGS = -c -O0 -g -G
+debug: CFLAGS = -c -O0 -g -G -Xcompiler -fopenmp
+debug: LDFLAGS = -lGL -lGLU -lglut -Xcompiler -fopenmp
 debug: clean all
 
-fast: CFLAGS = -c -O3 -arch=native -lineinfo
+fast: CFLAGS = -c -O3 -arch=native -lineinfo -Xcompiler -fopenmp
+fast: LDFLAGS = -lGL -lGLU -lglut -Xcompiler -fopenmp
 fast: clean all
 
 run-debug: debug

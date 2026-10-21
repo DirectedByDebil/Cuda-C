@@ -5,7 +5,6 @@
 #include "example/common/cpu_anim.h"
 
 #define N 20
-#define DIM 1000
 
 #define DIM 1024
 #define PI 3.1415926535897932f
@@ -329,13 +328,21 @@ __global__ void animationKernel(unsigned char *ptr, int ticks)
 	float fx = x - DIM/2;
 	float fy = y - DIM/2;
 	float d = sqrtf( fx * fx + fy * fy );
-	
+
+    /*
 	unsigned char grey = (unsigned char) (128.0f + 127.0f * cos(d/10.0f - ticks / 7.0f) / (d / 10.0f + 1.0f));
-	
-	ptr[offset*4 + 0] = grey;
+    ptr[offset*4 + 0] = grey;
 	ptr[offset*4 + 1] = grey;
 	ptr[offset*4 + 2] = grey;
 	ptr[offset*4 + 3] = 255;
+    */
+
+    unsigned char turquoise = (unsigned char)(80.0f + 175.0f * cosf(d/10.0f - ticks/7.0f) / (d/10.0f + 1.0f));
+
+    ptr[offset*4 + 0] = turquoise * 0.2f;
+    ptr[offset*4 + 1] = turquoise;
+    ptr[offset*4 + 2] = turquoise * 0.9f;
+    ptr[offset*4 + 3] = 255;
 }
 
 void generate_frame(DataBlock *d, int ticks)
@@ -409,7 +416,8 @@ void testDotProduct()
 	HANDLE_ERROR(cudaMalloc((void**)&dev_b, M*sizeof(float)));
 	HANDLE_ERROR(cudaMalloc((void**)&dev_partial_c, blocksPerGrid*sizeof(float)));
 	
-	for(int i=0; i<M; i++) {
+	for(int i=0; i<M; i++)
+    {
 		a[i] = i;
 		b[i] = i*2;
 	}
@@ -460,7 +468,7 @@ __global__ void bitmapKernel( unsigned char *ptr ) {
 	
 	ptr[offset*4 + 0] = 0;
 	ptr[offset*4 + 1] = shared[15-threadIdx.x][15-threadIdx.y];
-	ptr[offset*4 + 2] = 0;
+	ptr[offset*4 + 2] = shared[15-threadIdx.x][15-threadIdx.y];
 	ptr[offset*4 + 3] = 255;
 }
 
@@ -1049,14 +1057,522 @@ void test_heat_animation_tex (const bool isTex2D)
 
 #pragma endregion
 
+
+#pragma region Heat_SingleGPU_Clean
+
+#define HEAT_STEPS_PER_FRAME 90
+
+struct HeatDataSingle
+{
+    float *dev_inSrc;
+    float *dev_outSrc;
+    float *dev_constSrc;
+    unsigned char *output_bitmap;
+};
+
+static void heat_init_host(float *temp, int dim)
+{
+    const float s = (float)dim / 1024.0f;
+    for (int i = 0; i < dim * dim; i++) temp[i] = 0.0f;
+
+    int x0 = (int)(300*s), x1 = (int)(600*s);
+    int y0 = (int)(310*s), y1 = (int)(601*s);
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++)
+            temp[y*dim + x] = MAX_TEMP;
+
+    temp[(int)(100*s)*dim + (int)(100*s)] = (MAX_TEMP + MIN_TEMP) * 0.5f;
+    temp[(int)(100*s)*dim + (int)(700*s)] = MIN_TEMP;
+    temp[(int)(300*s)*dim + (int)(300*s)] = MIN_TEMP;
+    temp[(int)(700*s)*dim + (int)(200*s)] = MIN_TEMP;
+
+    for (int y = (int)(800*s); y < (int)(900*s); y++)
+        for (int x = (int)(400*s); x < (int)(500*s); x++)
+            temp[y*dim + x] = MIN_TEMP;
+}
+
+static void heat_init_host_in(float *temp, int dim)
+{
+    heat_init_host(temp, dim);
+    const float s = (float)dim / 1024.0f;
+    for (int y = (int)(800*s); y < dim; y++)
+        for (int x = 0; x < (int)(200*s); x++)
+            temp[y*dim + x] = MAX_TEMP;
+}
+
+
+__global__ void blend_kernel_dim(float *outSrc, const float *inSrc, int dim)
+{
+    int x = threadIdx.x + blockIdx.x * blockDim.x;
+    int y = threadIdx.y + blockIdx.y * blockDim.y;
+    int offset = x + y * blockDim.x * gridDim.x;
+
+    int left  = offset - 1;
+    int right = offset + 1;
+    if (x == 0)      left++;
+    if (x == dim-1)  right--;
+
+    int top    = offset - dim;
+    int bottom = offset + dim;
+    if (y == 0)      top    += dim;
+    if (y == dim-1)  bottom -= dim;
+
+    outSrc[offset] = inSrc[offset] + SPEED *
+        (inSrc[top] + inSrc[bottom] + inSrc[left] + inSrc[right] - 4.0f * inSrc[offset]);
+}
+
+__global__ void copy_const_kernel_dim(float *iptr, const float *cptr, int dim)
+{
+    int x = threadIdx.x + blockIdx.x * blockDim.x;
+    int y = threadIdx.y + blockIdx.y * blockDim.y;
+    int offset = x + y * blockDim.x * gridDim.x;
+    if (cptr[offset] != 0.0f) iptr[offset] = cptr[offset];
+}
+
+
+static void heat_alloc(HeatDataSingle *d, int dim, size_t *img_bytes)
+{
+    *img_bytes = (size_t)dim * dim * sizeof(float);
+    HANDLE_ERROR(cudaMalloc((void**)&d->dev_inSrc,   *img_bytes));
+    HANDLE_ERROR(cudaMalloc((void**)&d->dev_outSrc,  *img_bytes));
+    HANDLE_ERROR(cudaMalloc((void**)&d->dev_constSrc,*img_bytes));
+    HANDLE_ERROR(cudaMalloc((void**)&d->output_bitmap, (size_t)dim * dim * 4));
+}
+
+static void heat_free(HeatDataSingle *d)
+{
+    cudaFree(d->dev_inSrc);
+    cudaFree(d->dev_outSrc);
+    cudaFree(d->dev_constSrc);
+    cudaFree(d->output_bitmap);
+}
+
+static void heat_upload(HeatDataSingle *d, int dim)
+{
+    float *tmp_const = (float*)malloc((size_t)dim * dim * sizeof(float));
+    float *tmp_in    = (float*)malloc((size_t)dim * dim * sizeof(float));
+    heat_init_host(tmp_const, dim);
+    heat_init_host_in(tmp_in, dim);
+
+    size_t bytes = (size_t)dim * dim * sizeof(float);
+    HANDLE_ERROR(cudaMemcpy(d->dev_constSrc, tmp_const, bytes, cudaMemcpyHostToDevice));
+    HANDLE_ERROR(cudaMemcpy(d->dev_inSrc,    tmp_in,    bytes, cudaMemcpyHostToDevice));
+
+    free(tmp_const);
+    free(tmp_in);
+}
+
+static float heat_run_single_gpu(int dim, int nFrames, bool verbose)
+{
+    HeatDataSingle d = {};
+    size_t img_bytes = 0;
+    heat_alloc(&d, dim, &img_bytes);
+    heat_upload(&d, dim);
+
+    dim3 blocks(dim / 16, dim / 16);
+    dim3 threads(16, 16);
+
+    cudaEvent_t start, stop;
+    HANDLE_ERROR(cudaEventCreate(&start));
+    HANDLE_ERROR(cudaEventCreate(&stop));
+
+    // прогрев (несколько кадров без замера)
+    for (int w = 0; w < 3; ++w) {
+        for (int i = 0; i < HEAT_STEPS_PER_FRAME; ++i) {
+            copy_const_kernel_dim<<<blocks, threads>>>(d.dev_inSrc,  d.dev_constSrc, dim);
+            blend_kernel_dim    <<<blocks, threads>>>(d.dev_outSrc, d.dev_inSrc,    dim);
+            float *tmp = d.dev_inSrc; d.dev_inSrc = d.dev_outSrc; d.dev_outSrc = tmp;
+        }
+    }
+    HANDLE_ERROR(cudaDeviceSynchronize());
+
+    float totalMs = 0.0f;
+    HANDLE_ERROR(cudaEventRecord(start, 0));
+    for (int f = 0; f < nFrames; ++f) {
+        for (int i = 0; i < HEAT_STEPS_PER_FRAME; ++i) {
+
+            copy_const_kernel_dim<<<blocks, threads>>>(d.dev_inSrc,  d.dev_constSrc, dim);
+            blend_kernel_dim    <<<blocks, threads>>>(d.dev_outSrc, d.dev_inSrc,    dim);
+            
+            float *tmp = d.dev_inSrc; d.dev_inSrc = d.dev_outSrc; d.dev_outSrc = tmp;
+        }
+    }
+    HANDLE_ERROR(cudaEventRecord(stop, 0));
+    HANDLE_ERROR(cudaEventSynchronize(stop));
+    HANDLE_ERROR(cudaEventElapsedTime(&totalMs, start, stop));
+
+    HANDLE_ERROR(cudaEventDestroy(start));
+    HANDLE_ERROR(cudaEventDestroy(stop));
+
+    float avgMs = totalMs / (float)nFrames;
+
+    if (verbose) {
+        printf("[heat 1GPU] dim=%d, frames=%d, avg frame time = %.3f ms (%.3f ms/step)\n",
+            dim, nFrames, avgMs, avgMs / HEAT_STEPS_PER_FRAME);
+    }
+
+    heat_free(&d);
+    return avgMs;
+}
+
+
+void test_heat_single_gpu_table()
+{
+    const int dims[]       = { 64, 128, 256, 512, 1024, 2048 };
+    const int nDims        = sizeof(dims) / sizeof(dims[0]);
+    const int framesToAvg  = 5;
+
+    printf("\n=== Heat equation, single GPU ===\n");
+    printf("%8s | %12s | %12s\n", "DIM", "frame [ms]", "step [ms]");
+    printf("---------+--------------+-------------\n");
+
+    for (int k = 0; k < nDims; ++k) {
+        int dim = dims[k];
+        float ms = heat_run_single_gpu(dim, framesToAvg, /*verbose=*/false);
+        printf("%8d | %12.3f | %12.3f\n", dim, ms, ms / HEAT_STEPS_PER_FRAME);
+    }
+    printf("\n");
+}
+
+#pragma endregion
+
+
+#pragma region Heat_MultiGPU
+
+// ============================================================
+//  Теплообмен на N GPU.
+//  Разбиение: полосы по строкам (rows = DIM / nGPU).
+//  Каждая GPU держит (rows+2) x DIM — 2 гало-строки.
+//  Обмен гало: через pinned host staging (D2H -> H2D).
+//  Замер: cudaEvent вокруг цикла кадров.
+// ============================================================
+
+#define HEAT_STEPS_PER_FRAME 90
+
+// ---- Ядра для полосы с гало ----
+// буфер: (rows+2) x dim, stride = dim
+// полезная область: y in [1, rows]
+__global__ void blend_kernel_strip(float *outSrc, const float *inSrc, int dim, int rows)
+{
+    int x = threadIdx.x + blockIdx.x * blockDim.x;
+    int y = threadIdx.y + blockIdx.y * blockDim.y;
+    if (x >= dim || y < 1 || y > rows) return;
+
+    int offset = x + y * dim;
+
+    int left  = offset - 1;
+    int right = offset + 1;
+    if (x == 0)       left++;
+    if (x == dim - 1) right--;
+
+    int top    = offset - dim;
+    int bottom = offset + dim;
+
+    outSrc[offset] = inSrc[offset] + SPEED *
+        (inSrc[top] + inSrc[bottom] + inSrc[left] + inSrc[right] - 4.0f * inSrc[offset]);
+}
+
+__global__ void copy_const_kernel_strip(float *iptr, const float *cptr, int dim, int rows)
+{
+    int x = threadIdx.x + blockIdx.x * blockDim.x;
+    int y = threadIdx.y + blockIdx.y * blockDim.y;
+    if (x >= dim || y < 1 || y > rows) return;
+    int offset = x + y * dim;
+    if (cptr[offset] != 0.0f) iptr[offset] = cptr[offset];
+}
+
+struct HeatDataMulti
+{
+    int dim;
+    int nGPU;
+    int rows;
+    int stride;
+    size_t strip_bytes;
+
+    int     *deviceId;
+    float  **dev_inSrc;
+    float  **dev_outSrc;
+    float  **dev_constSrc;
+    float  **host_in;
+    float  **host_out;
+
+    cudaEvent_t start, stop;
+};
+
+static void heat_multi_init(HeatDataMulti *d, int dim, int nGPU, const int *deviceId)
+{
+    if (dim % nGPU != 0 || dim % 16 != 0 || (dim / nGPU) % 16 != 0) {
+        fprintf(stderr, "heat_multi: dim must be multiple of nGPU*16\n");
+        d->nGPU = 0;
+        return;
+    }
+
+    d->dim        = dim;
+    d->nGPU       = nGPU;
+    d->rows       = dim / nGPU;
+    d->stride     = dim;
+    d->strip_bytes = (size_t)(d->rows + 2) * dim * sizeof(float);
+
+    d->deviceId    = new int[nGPU];
+    d->dev_inSrc   = new float*[nGPU];
+    d->dev_outSrc  = new float*[nGPU];
+    d->dev_constSrc= new float*[nGPU];
+    d->host_in     = new float*[nGPU];
+    d->host_out    = new float*[nGPU];
+
+    const float s = (float)dim / 1024.0f;
+    float *full_const = (float*)calloc((size_t)dim * dim, sizeof(float));
+    float *full_in    = (float*)calloc((size_t)dim * dim, sizeof(float));
+
+    for (int i = 0; i < dim * dim; i++) {
+        int x = i % dim, y = i / dim;
+        if ((x > 300*s) && (x < 600*s) && (y > 310*s) && (y < 601*s))
+            full_const[i] = MAX_TEMP;
+    }
+    full_const[(int)(100*s)*dim + (int)(100*s)] = (MAX_TEMP + MIN_TEMP) * 0.5f;
+    full_const[(int)(100*s)*dim + (int)(700*s)] = MIN_TEMP;
+    full_const[(int)(300*s)*dim + (int)(300*s)] = MIN_TEMP;
+    full_const[(int)(700*s)*dim + (int)(200*s)] = MIN_TEMP;
+    for (int y = (int)(800*s); y < (int)(900*s); y++)
+        for (int x = (int)(400*s); x < (int)(500*s); x++)
+            full_const[y*dim + x] = MIN_TEMP;
+
+    memcpy(full_in, full_const, (size_t)dim*dim*sizeof(float));
+    for (int y = (int)(800*s); y < dim; y++)
+        for (int x = 0; x < (int)(200*s); x++)
+            full_in[y*dim + x] = MAX_TEMP;
+
+    for (int k = 0; k < nGPU; k++) {
+        d->deviceId[k] = deviceId[k];
+        cudaSetDevice(deviceId[k]);
+
+        HANDLE_ERROR(cudaMalloc((void**)&d->dev_inSrc[k],  d->strip_bytes));
+        HANDLE_ERROR(cudaMalloc((void**)&d->dev_outSrc[k], d->strip_bytes));
+        HANDLE_ERROR(cudaMalloc((void**)&d->dev_constSrc[k], d->strip_bytes));
+        HANDLE_ERROR(cudaMallocHost((void**)&d->host_in[k],  d->strip_bytes));
+        HANDLE_ERROR(cudaMallocHost((void**)&d->host_out[k], d->strip_bytes));
+
+        HANDLE_ERROR(cudaMemset(d->dev_inSrc[k],    0, d->strip_bytes));
+        HANDLE_ERROR(cudaMemset(d->dev_outSrc[k],   0, d->strip_bytes));
+        HANDLE_ERROR(cudaMemset(d->dev_constSrc[k], 0, d->strip_bytes));
+
+        // host_in = полная полоса с гало (зеркальные границы на краях)
+        float *h = d->host_in[k];
+        memset(h, 0, d->strip_bytes);
+        for (int y = 1; y <= d->rows; y++) {
+            int gy = k * d->rows + (y - 1);
+            memcpy(&h[y * dim], &full_in[gy * dim], dim * sizeof(float));
+        }
+        if (k > 0) {
+            int gy = k * d->rows - 1;
+            memcpy(&h[0], &full_in[gy * dim], dim * sizeof(float));
+        } else {
+            memcpy(&h[0], &full_in[0], dim * sizeof(float));
+        }
+        if (k < nGPU - 1) {
+            int gy = (k + 1) * d->rows;
+            memcpy(&h[(d->rows + 1) * dim], &full_in[gy * dim], dim * sizeof(float));
+        } else {
+            int gy = dim - 1;
+            memcpy(&h[(d->rows + 1) * dim], &full_in[gy * dim], dim * sizeof(float));
+        }
+        HANDLE_ERROR(cudaMemcpy(d->dev_inSrc[k], h, d->strip_bytes, cudaMemcpyHostToDevice));
+
+        // constSrc = та же полоса без гало
+        float *hc = (float*)calloc(d->rows + 2, dim * sizeof(float));
+        for (int y = 1; y <= d->rows; y++) {
+            int gy = k * d->rows + (y - 1);
+            memcpy(&hc[y * dim], &full_const[gy * dim], dim * sizeof(float));
+        }
+        HANDLE_ERROR(cudaMemcpy(d->dev_constSrc[k], hc, d->strip_bytes, cudaMemcpyHostToDevice));
+        free(hc);
+    }
+
+    free(full_const);
+    free(full_in);
+
+    cudaSetDevice(d->deviceId[0]);
+    HANDLE_ERROR(cudaEventCreate(&d->start));
+    HANDLE_ERROR(cudaEventCreate(&d->stop));
+}
+
+// ---- Освобождение ----
+static void heat_multi_free(HeatDataMulti *d)
+{
+    for (int k = 0; k < d->nGPU; k++) {
+        cudaSetDevice(d->deviceId[k]);
+        cudaFree(d->dev_inSrc[k]);
+        cudaFree(d->dev_outSrc[k]);
+        cudaFree(d->dev_constSrc[k]);
+        cudaFreeHost(d->host_in[k]);
+        cudaFreeHost(d->host_out[k]);
+    }
+    cudaSetDevice(d->deviceId[0]);
+    cudaEventDestroy(d->start);
+    cudaEventDestroy(d->stop);
+    delete[] d->deviceId;
+    delete[] d->dev_inSrc;
+    delete[] d->dev_outSrc;
+    delete[] d->dev_constSrc;
+    delete[] d->host_in;
+    delete[] d->host_out;
+}
+
+// ---- Обмен гало через pinned host staging ----
+static void heat_multi_exchange_halos(HeatDataMulti *d)
+{
+    const int dim = d->dim, rows = d->rows;
+
+    // 1) Забрать с каждой GPU ПОЛЕЗНЫЕ граничные строки (y=1 и y=rows) в host_in
+    //    (копируем всю полосу — проще; для оптимизации можно только 2 строки)
+    for (int k = 0; k < d->nGPU; k++) {
+        cudaSetDevice(d->deviceId[k]);
+        HANDLE_ERROR(cudaMemcpy(d->host_in[k], d->dev_inSrc[k],
+                                d->strip_bytes, cudaMemcpyDeviceToHost));
+    }
+
+    // 2) Собрать новые гало-строки в host_out, зеркальные на краях
+    for (int k = 0; k < d->nGPU; k++) {
+        if (k > 0) {
+            memcpy(&d->host_out[k][0],
+                   &d->host_in[k-1][rows * dim], dim * sizeof(float));
+        } else {
+            memcpy(&d->host_out[k][0],
+                   &d->host_in[k][1 * dim], dim * sizeof(float));
+        }
+        if (k < d->nGPU - 1) {
+            memcpy(&d->host_out[k][(rows + 1) * dim],
+                   &d->host_in[k+1][1 * dim], dim * sizeof(float));
+        } else {
+            memcpy(&d->host_out[k][(rows + 1) * dim],
+                   &d->host_in[k][rows * dim], dim * sizeof(float));
+        }
+    }
+
+    // 3) Залить обратно только 2 гало-строки
+    for (int k = 0; k < d->nGPU; k++) {
+        cudaSetDevice(d->deviceId[k]);
+        HANDLE_ERROR(cudaMemcpy(&d->dev_inSrc[k][0],
+                                &d->host_out[k][0], dim * sizeof(float),
+                                cudaMemcpyHostToDevice));
+        HANDLE_ERROR(cudaMemcpy(&d->dev_inSrc[k][(rows + 1) * dim],
+                                &d->host_out[k][(rows + 1) * dim], dim * sizeof(float),
+                                cudaMemcpyHostToDevice));
+    }
+}
+
+// ---- Один шаг (copy_const + blend + обмен гало) ----
+static void heat_multi_run_frame(HeatDataMulti *d)
+{
+    dim3 threads(16, 16);
+    dim3 blocks((d->dim + 15) / 16, (d->rows + 2 + 15) / 16);
+
+    #pragma omp parallel num_threads(d->nGPU)
+    {
+        #pragma omp for schedule(static, 1)
+        for (int k = 0; k < d->nGPU; k++) {
+            cudaSetDevice(d->deviceId[k]);
+            copy_const_kernel_strip<<<blocks, threads>>>(d->dev_inSrc[k],  d->dev_constSrc[k],
+                                                        d->dim, d->rows);
+            blend_kernel_strip    <<<blocks, threads>>>(d->dev_outSrc[k], d->dev_inSrc[k],
+                                                        d->dim, d->rows);
+            float *t = d->dev_inSrc[k];
+            d->dev_inSrc[k]  = d->dev_outSrc[k];
+            d->dev_outSrc[k] = t;
+        }
+    }
+
+    for (int k = 0; k < d->nGPU; k++) {
+        cudaSetDevice(d->deviceId[k]);
+        HANDLE_ERROR(cudaDeviceSynchronize());
+    }
+    heat_multi_exchange_halos(d);
+}
+
+
+static float heat_run_multi_gpu(int dim, int nGPU, const int *deviceId,
+                                int nFrames, bool verbose)
+{
+    HeatDataMulti d = {};
+    heat_multi_init(&d, dim, nGPU, deviceId);
+    if (d.nGPU != nGPU) return -1.0f;
+
+    cudaSetDevice(deviceId[0]);
+    HANDLE_ERROR(cudaEventRecord(d.start, 0));
+    for (int f = 0; f < nFrames; ++f) {
+        for (int i = 0; i < HEAT_STEPS_PER_FRAME; ++i) {
+            heat_multi_run_frame(&d);
+        }
+    }
+    HANDLE_ERROR(cudaEventRecord(d.stop, 0));
+    HANDLE_ERROR(cudaEventSynchronize(d.stop));
+    HANDLE_ERROR(cudaGetLastError());
+
+    float totalMs;
+    HANDLE_ERROR(cudaEventElapsedTime(&totalMs, d.start, d.stop));
+    float avgMs = totalMs / (float)nFrames;
+
+    if (verbose)
+        printf("[heat %dGPU] dim=%d, frames=%d, avg frame = %.3f ms (%.3f ms/step)\n",
+            nGPU, dim, nFrames, avgMs, avgMs / HEAT_STEPS_PER_FRAME);
+
+    heat_multi_free(&d);
+    return avgMs;
+}
+
+
+void test_heat_multi_gpu_table()
+{
+    const int nGPUs[] = { 1, 2, 4 };
+    const int nGPUn   = sizeof(nGPUs) / sizeof(nGPUs[0]);
+    const int dims[]  = { 64, 128, 256, 512, 1024, 2048 };
+    const int nDims   = sizeof(dims) / sizeof(dims[0]);
+    const int frames  = 5;
+
+    int maxGPU = 0;
+    for (int i = 0; i < nGPUn; i++) if (nGPUs[i] > maxGPU) maxGPU = nGPUs[i];
+    int *devIds = new int[maxGPU];
+    for (int i = 0; i < maxGPU; i++) devIds[i] = i;
+
+    printf("\n=== Heat equation, multi-GPU (rows split + halo exchange) ===\n");
+    printf("%6s | %6s | %12s | %12s | %10s | %10s\n",
+        "DIM", "nGPU", "frame [ms]", "step [ms]", "speedup", "efficiency");
+    printf("-------+--------+--------------+--------------+------------+------------\n");
+
+    for (int d = 0; d < nDims; d++) {
+        int dim = dims[d];
+        float t1 = 0.0f;
+        for (int g = 0; g < nGPUn; g++) {
+            int ng = nGPUs[g];
+            if (dim % ng != 0 || dim % 16 != 0 || (dim/ng) % 16 != 0) {
+                printf("%6d | %6d |      skip (divisibility)\n", dim, ng);
+                continue;
+            }
+            float ms = heat_run_multi_gpu(dim, ng, devIds, frames, false);
+            if (g == 0) t1 = ms;
+            float speedup = (ms > 0) ? t1 / ms : 0.0f;
+            float eff     = (ng > 0) ? speedup / ng : 0.0f;
+            printf("%6d | %6d | %12.3f | %12.3f | %10.3f | %10.3f\n",
+                dim, ng, ms, ms / HEAT_STEPS_PER_FRAME, speedup, eff);
+        }
+        printf("-------+--------+--------------+--------------+------------+------------\n");
+    }
+    delete[] devIds;
+}
+
+#pragma endregion
+
+
 int main (int argc, char* argv[])
 {
+    //viewDeviceProps();
+
     //========== laba 3 ================
     
     //parallelExample_threads();
     //testAnimation();
     //testDotProduct();
-    //estSharedRaster();
+    //testSharedRaster();
     
     
     //========== laba 4 ================
@@ -1066,10 +1582,12 @@ int main (int argc, char* argv[])
 
     //========== laba 5 ================
     //test_heat_animation();
+    test_heat_single_gpu_table();
+    //test_heat_multi_gpu_table();
 
-    bool isTex2D = true;
-    isTex2D = false;
-    test_heat_animation_tex(isTex2D);
+    //bool isTex2D = true;
+    //isTex2D = false;
+    //test_heat_animation_tex(isTex2D);
 
     return 0;
 }
