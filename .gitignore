@@ -8,3 +8,4 @@
 cuda_*
 *.o
 *.vscode
+*.venv
