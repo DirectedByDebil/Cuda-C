@@ -1,15 +1,3 @@
-// Multi-GPU ray tracing
-//
-// Стратегия:
-//   * Сцена (массив Sphere) копируется на каждую GPU целиком (≈48 КБ для 2000 сфер).
-//   * Изображение DIM x DIM делится на N горизонтальных полос по rows = DIM / nGPU строк.
-//   * Каждая GPU рендерит свою полосу независимо (гало-обмена нет).
-//   * В конце полосы собираются в один общий буфер на хосте (pinned memory).
-//
-// Что измеряем:
-//   * kernel_ms  — только время работы GPU-ядер;
-//   * frame_ms   — полное время (ядро + DeviceToHost-копирование).
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,7 +25,7 @@ struct Sphere
     float radius;
     float x, y, z;
 
-    __device__ float hit(float ox, float oy, float *n)
+    __device__ float hit(float ox, float oy, float *n) const
     {
         float dx = ox - x;
         float dy = oy - y;
@@ -220,6 +208,8 @@ static void spheres_multi_run_frame(SphereDataMulti *d)
         CUDA_CHECK(cudaDeviceSynchronize());
         CUDA_CHECK(cudaGetLastError());
     }
+
+    CUDA_CHECK(cudaSetDevice(d->deviceId[0]));
 }
 
 
@@ -233,6 +223,8 @@ static void spheres_multi_gather(SphereDataMulti *d)
                 d->strip_bytes,
                 cudaMemcpyDeviceToHost);
     }
+
+    CUDA_CHECK(cudaSetDevice(d->deviceId[0]));
 }
 
 
@@ -264,10 +256,13 @@ static SpheresTiming spheres_run_multi_gpu(int dim, int nGPU, const int *deviceI
     CUDA_CHECK(cudaEventElapsedTime(&totalMs, d.start, d.stop));
 
     // 2) Kernel only
+    CUDA_CHECK(cudaSetDevice(deviceId[0]));
     CUDA_CHECK(cudaEventRecord(d.kernelStart, 0));
     for (int f = 0; f < nFrames; ++f) {
         spheres_multi_run_frame(&d);
     }
+
+    CUDA_CHECK(cudaSetDevice(deviceId[0]));
     CUDA_CHECK(cudaEventRecord(d.kernelStop, 0));
     CUDA_CHECK(cudaEventSynchronize(d.kernelStop));
     float kernelMs = 0.0f;
@@ -345,11 +340,6 @@ void test_spheres_multi_gpu_table()
     delete[] devIds;
 }
 
-
-/*
-nvcc -O2 -Xcompiler -fopenmp spheres.cu -o spheres
-./spheres
-*/
 
 int main(int argc, char* argv[])
 {

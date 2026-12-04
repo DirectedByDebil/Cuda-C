@@ -69,7 +69,7 @@ def plot_combined(groups, out_dir):
     ax_frame, ax_step = axes[0]
     ax_speedup, ax_eff = axes[1]
 
-    # (1) Полное время (ядро + D2H)
+    # (1) Полное время
     for ng in sorted(groups):
         sub = groups[ng]
         dims = [r["DIM"] for r in sub]
@@ -79,7 +79,7 @@ def plot_combined(groups, out_dir):
     ax_frame.set_yscale("log")
     ax_frame.set_xlabel("Размер изображения DIM (log₂)")
     ax_frame.set_ylabel("Полное время, мс (log)")
-    ax_frame.set_title("Полное время рендеринга (ядро + D2H)")
+    ax_frame.set_title("Полное время рендеринга")
     ax_frame.grid(True, which="both", ls="--", alpha=0.4)
     ax_frame.legend(title="Число GPU")
 
@@ -93,7 +93,7 @@ def plot_combined(groups, out_dir):
     ax_step.set_yscale("log")
     ax_step.set_xlabel("Размер изображения DIM (log₂)")
     ax_step.set_ylabel("Время вычислений, мс (log)")
-    ax_step.set_title("Время работы GPU-ядра (без D2H)")
+    ax_step.set_title("Время работы GPU-ядра")
     ax_step.grid(True, which="both", ls="--", alpha=0.4)
     ax_step.legend(title="Число GPU")
 
@@ -201,7 +201,7 @@ def plot_bars_frame(rows, out_dir):
     print(f"Saved: {out}")
 
 
-# python view_lab2.py --csv spheres_multi_gpu_results.csv -od plots_spheres
+# python3 view_lab2.py --csv spheres_multi_gpu_results.csv -od plots_spheres
 
 args = parse_args()
 os.makedirs(args.out_dir, exist_ok=True)
