@@ -148,6 +148,17 @@ def attach_speedup_eff(groups):
                     r["efficiency"] = 0.0
 
 
+def _dedup_max_y(xs, ys):
+    """Для каждого уникального x оставить только точку с максимальным y."""
+    best = {}
+    for x, y in zip(xs, ys):
+        if x not in best or y > best[x]:
+            best[x] = y
+    xs_out = sorted(best)
+    ys_out = [best[x] for x in xs_out]
+    return xs_out, ys_out
+
+
 def plot_combined(variant_groups, out_dir):
     variants   = sorted(variant_groups)
     gpu_counts = sorted({g for by_gpu in variant_groups.values() for g in by_gpu})
@@ -158,103 +169,139 @@ def plot_combined(variant_groups, out_dir):
 
     palette = plt.rcParams["axes.prop_cycle"].by_key()["color"]
     markers = ["o", "s", "^", "D", "v", "P"]
+    linestyles = ["-", "--", "-.", ":"]
 
+    # ---------- 1. Время ----------
     for vi, variant in enumerate(variants):
         color = palette[vi % len(palette)]
-        by_gpu = variant_groups[variant]
+        ls = linestyles[vi % len(linestyles)]
         for gi, gpus in enumerate(gpu_counts):
-            sub = by_gpu.get(gpus)
+            sub = variant_groups[variant].get(gpus)
             if not sub: continue
-            ax_time.plot([r["N"] for r in sub], [r["avg_ms"] for r in sub],
-                         marker=markers[gi % len(markers)], ls="-",
+            xs = [r["N"] for r in sub]
+            ys = [r["avg_ms"] for r in sub]
+            xs, ys = _dedup_max_y(xs, ys)
+            ax_time.plot(xs, ys,
+                         marker=markers[gi % len(markers)], ls=ls,
                          color=color, alpha=0.85,
                          label=f"{variant}, {gpus} GPU")
     ax_time.set_xscale("log", base=2); ax_time.set_yscale("log")
     ax_time.set_xlabel("N (log₂)"); ax_time.set_ylabel("Время, мс (log)")
     ax_time.set_title("Полное время N-body")
-    ax_time.grid(True, which="both", ls="--", alpha=0.4)
+    ax_time.grid(True, which="major", ls="--", alpha=0.4)
     ax_time.legend(fontsize=7, ncol=2)
 
+    # ---------- 2. Ускорение ----------
     for vi, variant in enumerate(variants):
         color = palette[vi % len(palette)]
-        by_gpu = variant_groups[variant]
+        ls = linestyles[vi % len(linestyles)]
         for gi, gpus in enumerate(gpu_counts):
             if gpus == 1: continue
-            sub = by_gpu.get(gpus)
+            sub = variant_groups[variant].get(gpus)
             if not sub: continue
-            ax_speed.plot([r["N"] for r in sub], [r["speedup"] for r in sub],
-                          marker=markers[gi % len(markers)], ls="-",
+            xs = [r["N"] for r in sub]
+            ys = [r["speedup"] for r in sub]
+            xs, ys = _dedup_max_y(xs, ys)
+            ax_speed.plot(xs, ys,
+                          marker=markers[gi % len(markers)], ls=ls,
                           color=color, alpha=0.85,
                           label=f"{variant}, {gpus} GPU")
-            ax_speed.axhline(gpus, ls=":", color=color, alpha=0.35)
+    ax_speed.axhline(2, ls=":", color="gray", alpha=0.45, label="идеал 2×")
+    ax_speed.axhline(4, ls=":", color="gray", alpha=0.45, label="идеал 4×")
     ax_speed.set_xscale("log", base=2)
+    ax_speed.set_ylim(0.9, 4.3)
     ax_speed.set_xlabel("N (log₂)"); ax_speed.set_ylabel("Speedup S = T₁/Tₙ")
     ax_speed.set_title("Ускорение")
-    ax_speed.grid(True, which="both", ls="--", alpha=0.4)
+    ax_speed.grid(True, which="major", ls="--", alpha=0.4)
     ax_speed.legend(fontsize=7, ncol=2)
 
+    # ---------- 3. Эффективность ----------
     for vi, variant in enumerate(variants):
         color = palette[vi % len(palette)]
-        by_gpu = variant_groups[variant]
+        ls = linestyles[vi % len(linestyles)]
         for gi, gpus in enumerate(gpu_counts):
             if gpus == 1: continue
-            sub = by_gpu.get(gpus)
+            sub = variant_groups[variant].get(gpus)
             if not sub: continue
-            ax_eff.plot([r["N"] for r in sub], [r["efficiency"] for r in sub],
-                        marker=markers[gi % len(markers)], ls="-",
+            xs = [r["N"] for r in sub]
+            ys = [r["efficiency"] for r in sub]
+            xs, ys = _dedup_max_y(xs, ys)
+            ax_eff.plot(xs, ys,
+                        marker=markers[gi % len(markers)], ls=ls,
                         color=color, alpha=0.85,
                         label=f"{variant}, {gpus} GPU")
+    ax_eff.axhline(1.0, ls=":", color="gray", alpha=0.5, label="идеал 1.0")
     ax_eff.set_xscale("log", base=2)
+    ax_eff.set_ylim(0, 1.15)
     ax_eff.set_xlabel("N (log₂)"); ax_eff.set_ylabel("Efficiency E = S/nGPU")
     ax_eff.set_title("Эффективность распараллеливания")
-    ax_eff.set_ylim(0, 1.1)
-    ax_eff.grid(True, which="both", ls="--", alpha=0.4)
+    ax_eff.grid(True, which="major", ls="--", alpha=0.4)
     ax_eff.legend(fontsize=7, ncol=2)
 
+    # ---------- 4. TFLOP/s ----------
     for vi, variant in enumerate(variants):
         color = palette[vi % len(palette)]
-        by_gpu = variant_groups[variant]
+        ls = linestyles[vi % len(linestyles)]
         for gi, gpus in enumerate(gpu_counts):
-            sub = by_gpu.get(gpus)
+            sub = variant_groups[variant].get(gpus)
             if not sub: continue
-            ax_tflops.plot([r["N"] for r in sub], [r["tflops"] for r in sub],
-                           marker=markers[gi % len(markers)], ls="-",
+            xs = [r["N"] for r in sub]
+            ys = [r["tflops"] for r in sub]
+            xs, ys = _dedup_max_y(xs, ys)
+            ax_tflops.plot(xs, ys,
+                           marker=markers[gi % len(markers)], ls=ls,
                            color=color, alpha=0.85,
                            label=f"{variant}, {gpus} GPU")
     ax_tflops.set_xscale("log", base=2)
+    ax_tflops.set_yscale("linear")
+    ax_tflops.set_ylim(0, 1.8)
     ax_tflops.set_xlabel("N (log₂)"); ax_tflops.set_ylabel("TFLOP/s")
     ax_tflops.set_title("Производительность")
-    ax_tflops.grid(True, which="both", ls="--", alpha=0.4)
+    ax_tflops.grid(True, which="major", ls="--", alpha=0.4)
     ax_tflops.legend(fontsize=7, ncol=2)
 
+    # ---------- 5. Время на пару ----------
     for vi, variant in enumerate(variants):
         color = palette[vi % len(palette)]
-        by_gpu = variant_groups[variant]
+        ls = linestyles[vi % len(linestyles)]
         for gi, gpus in enumerate(gpu_counts):
-            sub = by_gpu.get(gpus)
+            sub = variant_groups[variant].get(gpus)
             if not sub: continue
-            ax_mspp.plot([r["N"] for r in sub],
-                         [r["ms_per_pair"] * 1e9 for r in sub],
-                         marker=markers[gi % len(markers)], ls="-",
+            xs = [r["N"] for r in sub]
+            ys = [r["ms_per_pair"] * 1e9 for r in sub]
+            xs, ys = _dedup_max_y(xs, ys)
+            ax_mspp.plot(xs, ys,
+                         marker=markers[gi % len(markers)], ls=ls,
                          color=color, alpha=0.85,
                          label=f"{variant}, {gpus} GPU")
     ax_mspp.set_xscale("log", base=2); ax_mspp.set_yscale("log")
     ax_mspp.set_xlabel("N (log₂)"); ax_mspp.set_ylabel("Время на пару, нс (log)")
     ax_mspp.set_title("Стоимость одной пары")
-    ax_mspp.grid(True, which="both", ls="--", alpha=0.4)
+    ax_mspp.grid(True, which="major", ls="--", alpha=0.4)
     ax_mspp.legend(fontsize=7, ncol=2)
 
-    ax_sum.set_xscale("log", base=2)
-    ax_sum.set_xlabel("N (log₂)"); ax_sum.set_ylabel("Ускорение на 4 GPU")
-    ax_sum.set_title("Ускорение при 4 GPU")
-    ax_sum.grid(True, which="both", ls="--", alpha=0.4)
+    # ---------- 6. Speedup при 4 GPU ----------
     for vi, variant in enumerate(variants):
         color = palette[vi % len(palette)]
+        ls = linestyles[vi % len(linestyles)]
         sub = variant_groups[variant].get(4, [])
         if not sub: continue
-        ax_sum.plot([r["N"] for r in sub], [r["speedup"] for r in sub],
-                    marker="o", color=color, label=variant)
+        xs = [r["N"] for r in sub]
+        ys = [r["speedup"] for r in sub]
+        xs, ys = _dedup_max_y(xs, ys)
+        ax_sum.plot(xs, ys, marker="o", ls=ls, color=color, label=variant)
+        if ys:
+            imax = max(range(len(ys)), key=lambda i: ys[i])
+            ax_sum.annotate(f"{ys[imax]:.2f}×",
+                            xy=(xs[imax], ys[imax]),
+                            xytext=(5, 5), textcoords="offset points",
+                            fontsize=8, color=color)
     ax_sum.axhline(4, ls=":", color="gray", alpha=0.5, label="идеал 4×")
+    ax_sum.set_xscale("log", base=2)
+    ax_sum.set_ylim(0.5, 4.3)
+    ax_sum.set_xlabel("N (log₂)"); ax_sum.set_ylabel("Ускорение на 4 GPU")
+    ax_sum.set_title("Ускорение при 4 GPU")
+    ax_sum.grid(True, which="major", ls="--", alpha=0.4)
     ax_sum.legend(fontsize=8)
 
     fig.suptitle("N-body multi-GPU: время, ускорение, эффективность, TFLOP/s",
@@ -263,6 +310,7 @@ def plot_combined(variant_groups, out_dir):
     out = os.path.join(out_dir, "nbody.png")
     fig.savefig(out, dpi=150); plt.close(fig)
     print(f"Saved: {out}")
+
 
 
 def plot_bars_time(rows, out_dir):
